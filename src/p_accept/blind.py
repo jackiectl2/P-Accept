@@ -578,6 +578,28 @@ _TECHNICAL_APPENDIX_HEADER_RE = re.compile(
     r"))\r?$"
 )
 
+# ACL/EMNLP/NeurIPS appendix headings come out of PyMuPDF as the section number alone on its line and the
+# title on the next ("A\nImplementation Details", "B.2\n3D Reconstruction"). _is_letter_line_heading decides
+# which matches are headings.
+_LETTER_LINE_HEADER_RE = re.compile(
+    r"(?m)^[^\S\r\n]*(?P<header>[A-Z](?:\.\d+)*\.?[^\S\r\n]*\r?\n[^\S\r\n]*[A-Z0-9][^\r\n]*?)[^\S\r\n]*\r?$"
+)
+# A reference entry that a block boundary splits after an author initial ("M.\nZhang (2024). ...") or a leading
+# article ("A\nUnified Framework for ...") reads as an entry on its first line, or carries the rest of the entry
+# (venue, pages) on the next line of the same block.
+_REFERENCE_ENTRY_MARKER_RE = re.compile(
+    r"\b(?:19|20)\d{2}[a-z]?\.(?=\s|$)|\((?:19|20)\d{2}[a-z]?\)|\barXiv\b|\bProceedings\b|\bpp\.\s*\d|\bpages\s+\d"
+)
+_REFERENCE_ENTRY_TAIL_RE = re.compile(
+    r"\.\s+In\s+(?:Proceedings|Advances|Findings|[A-Z][a-z]*[A-Z][A-Za-z]*)\b|\bpages\s+\d+\s*[-–]\s*\d+"
+    r"|\bpp\.\s*\d|\barXiv\s+preprint\b|\bCoRR\b|\babs/\d|\b\d+\(\d+\):\d+"
+)
+_NEXT_LINE_RE = re.compile(r"\r?\n([^\r\n]*)")
+_SECTION_NUMBER_RE = re.compile(
+    r"^[^\S\r\n]*(?:(?:#{1,4}|\*{2})[^\S\r\n]*)?(?:(?i:appendix)[^\S\r\n]+)?(?P<num>[A-Z](?:\.\d+)*)\.?(?=\s|:|$)"
+)
+_CONTAINER_SECTION_PREFIXES = ("artifact appendix", "neurips paper checklist", "paper checklist")
+
 _NON_TECHNICAL_TERMINAL_PREFIXES = (
     "references",
     "bibliography",
@@ -659,14 +681,64 @@ def _is_wrapped_appendix_prose_match(text: str, match: re.Match[str]) -> bool:
     return False
 
 
-def _is_non_technical_header(header_text: str) -> bool:
+def _section_title(header_text: str) -> str:
     norm = re.sub(r"\s+", " ", header_text.strip().lower()).lstrip("#* ")
-    norm = re.sub(
-        r"^(?:appendix(?:\s+[a-z0-9]+(?:\.\d+)*)?|supplementary\s+material|[a-z](?:\.\d+)?|\d+(?:\.\d+)*)\s*(?:[:.\-–—]\s*|\s+)",
+    return re.sub(
+        r"^(?:appendix(?:\s+[a-z0-9]+(?:\.\d+)*)?|supplementary\s+material|[a-z](?:\.\d+)*|\d+(?:\.\d+)*)\s*(?:[:.\-–—]\s*|\s+)",
         "",
         norm,
     ).strip()
-    return any(norm.startswith(p) for p in _NON_TECHNICAL_TERMINAL_PREFIXES)
+
+
+def _is_non_technical_header(header_text: str) -> bool:
+    return _section_title(header_text).startswith(_NON_TECHNICAL_TERMINAL_PREFIXES)
+
+
+def _is_letter_line_heading(text: str, match: re.Match[str]) -> bool:
+    """Tell a two-line lettered heading from a lone capital that starts a wrapped line.
+
+    The line above must be blank and the title must contain a word. The title line must not read as a reference
+    entry, and the next line of the same block must not carry an entry's venue or pages; citations in the
+    section's own text do not count, so an appendix that opens by citing papers still opens.
+    """
+    above = text[: match.start()].split("\n")
+    if len(above) >= 2 and above[-2].strip():
+        return False
+    title = match.group("header").split("\n", 1)[1]
+    if not re.search(r"[A-Za-z]{2}", title):
+        return False
+    if _REFERENCE_ENTRY_MARKER_RE.search(title) or _REFERENCE_ENTRY_TAIL_RE.search(title):
+        return False
+    next_line = _NEXT_LINE_RE.match(text, match.end())
+    return not (next_line and _REFERENCE_ENTRY_TAIL_RE.search(next_line.group(1)))
+
+
+def _resolve_lettered_sections(events: list[tuple[int, int, str, str, bool]]) -> list[tuple[int, int, str, str]]:
+    """Place lettered headings in the sections that contain them.
+
+    A heading numbered under a dropped section is dropped with it at any depth (D.1 and D.1.2 under "D Broader
+    Impacts", A.2.1 under "A.2 Broader Impact"). An unnumbered Artifact Appendix or Paper Checklist holds the
+    lettered headings after it as its own subsections until the lettering restarts at A, which opens an appendix
+    placed after it; an artifact appendix's own "A Abstract" stays inside. A numbered "D Artifact Appendix" is a
+    dropped section like any other, so "E" after it opens normally.
+    """
+    resolved: list[tuple[int, int, str, str]] = []
+    in_container = False
+    dropped_num: str | None = None
+    for start, end, kind, hdr, lettered in events:
+        num_match = _SECTION_NUMBER_RE.match(hdr)
+        num = num_match.group("num") if num_match else ""
+        if lettered and in_container and (num != "A" or _section_title(hdr).startswith("abstract")):
+            continue
+        in_container = False
+        if dropped_num and num.startswith(dropped_num + "."):
+            kind = "drop"
+        else:
+            dropped_num = num if num and kind == "drop" else None
+        if kind == "drop" and not num and _section_title(hdr).startswith(_CONTAINER_SECTION_PREFIXES):
+            in_container = True
+        resolved.append((start, end, kind, hdr))
+    return resolved
 
 
 def _is_terminal_heading(text: str, match: re.Match[str]) -> bool:
@@ -726,8 +798,8 @@ def split_body_and_technical_appendix(text: str) -> tuple[str, str, dict[str, An
     """
     min_pos, inline_min_pos = _terminal_section_min_positions(len(text))
 
-    anchor_events: list[tuple[int, int, str, str]] = []
-    bare_lettered_events: list[tuple[int, int, str, str]] = []
+    anchor_events: list[tuple[int, int, str, str, bool]] = []
+    bare_lettered_events: list[tuple[int, int, str, str, bool]] = []
     guard_triggered = False
     for m in _TERMINAL_SECTION_RE.finditer(text):
         hdr = m.group("header")
@@ -738,11 +810,11 @@ def split_body_and_technical_appendix(text: str) -> tuple[str, str, dict[str, An
             continue
         if m.start("header") >= min_pos:
             kind = "drop" if _is_non_technical_header(hdr) else "appendix"
-            anchor_events.append((m.start(), m.end(), kind, hdr))
+            anchor_events.append((m.start(), m.end(), kind, hdr, False))
 
     for m in _INLINE_TERMINAL_SECTION_RE.finditer(text):
         if m.start() >= inline_min_pos:
-            anchor_events.append((m.start(), m.end(), "drop", m.group(0)))
+            anchor_events.append((m.start(), m.end(), "drop", m.group(0), False))
 
     for m in _TECHNICAL_APPENDIX_HEADER_RE.finditer(text):
         hdr = m.group("header")
@@ -751,11 +823,16 @@ def split_body_and_technical_appendix(text: str) -> tuple[str, str, dict[str, An
             continue
         if m.start() >= min_pos:
             kind = "drop" if _is_non_technical_header(hdr) else "appendix"
-            ev = (m.start(), m.end(), kind, hdr)
             if re.match(r"(?i)^(?:appendix|supplementary\b)", hdr.strip()):
-                anchor_events.append(ev)
+                anchor_events.append((m.start(), m.end(), kind, hdr, False))
             else:
-                bare_lettered_events.append(ev)
+                bare_lettered_events.append((m.start(), m.end(), kind, hdr, True))
+
+    for m in _LETTER_LINE_HEADER_RE.finditer(text):
+        if m.start() >= min_pos and _is_letter_line_heading(text, m):
+            hdr = m.group("header")
+            kind = "drop" if _is_non_technical_header(hdr) else "appendix"
+            bare_lettered_events.append((m.start(), m.end(), kind, hdr, True))
 
     # Bare lettered headings (e.g., "A. Experimental Setup") BEFORE References / Appendix are IEEE/ACM
     # main-body subsections; only accept them AFTER at least one terminal/explicit-appendix anchor.
@@ -768,13 +845,14 @@ def split_body_and_technical_appendix(text: str) -> tuple[str, str, dict[str, An
         return text.strip(), "", {"appendix_available": False, "mid_sentence_guard_triggered": guard_triggered}
 
     events.sort(key=lambda e: (e[0], 0 if e[2] == "drop" else 1))
-    dedup: list[tuple[int, int, str, str]] = []
+    deduped: list[tuple[int, int, str, str, bool]] = []
     for ev in events:
-        if dedup and abs(ev[0] - dedup[-1][0]) <= 12:
-            if dedup[-1][2] == "appendix" and ev[2] == "drop":
-                dedup[-1] = ev
+        if deduped and abs(ev[0] - deduped[-1][0]) <= 12:
+            if deduped[-1][2] == "appendix" and ev[2] == "drop":
+                deduped[-1] = ev
             continue
-        dedup.append(ev)
+        deduped.append(ev)
+    dedup = _resolve_lettered_sections(deduped)
 
     first_cut = dedup[0][0]
     main_body = text[:first_cut].strip()
