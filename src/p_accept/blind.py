@@ -586,13 +586,19 @@ _LETTER_LINE_HEADER_RE = re.compile(
 )
 # A reference entry that a block boundary splits after an author initial ("M.\nZhang (2024). ...") or a leading
 # article ("A\nUnified Framework for ...") reads as an entry on its first line, or carries the rest of the entry
-# (venue, pages) on the next line of the same block.
+# (year, venue, pages) on nearby lines of the same block.
 _REFERENCE_ENTRY_MARKER_RE = re.compile(
     r"\b(?:19|20)\d{2}[a-z]?\.(?=\s|$)|\((?:19|20)\d{2}[a-z]?\)|\barXiv\b|\bProceedings\b|\bpp\.\s*\d|\bpages\s+\d"
 )
 _REFERENCE_ENTRY_TAIL_RE = re.compile(
     r"\.\s+In\s+(?:Proceedings|Advances|Findings|[A-Z][a-z]*[A-Z][A-Za-z]*)\b|\bpages\s+\d+\s*[-–]\s*\d+"
     r"|\bpp\.\s*\d|\barXiv\s+preprint\b|\bCoRR\b|\babs/\d|\b\d+\(\d+\):\d+"
+)
+# A wrapped list of authors may end just before a publication year, as in "Smith. 2024.".
+_REFERENCE_CONTINUATION_RE = re.compile(
+    r"(?:^|\.\s+)(?:19|20)\d{2}[a-z]?\.(?=\s|$)"
+    r"|^\((?:19|20)\d{2}[a-z]?\)\.?(?=\s|$)"
+    r"|^In\s+(?:Proceedings of|Advances in Neural|Findings of)\b"
 )
 _NEXT_LINE_RE = re.compile(r"\r?\n([^\r\n]*)")
 _SECTION_NUMBER_RE = re.compile(
@@ -698,8 +704,8 @@ def _is_letter_line_heading(text: str, match: re.Match[str]) -> bool:
     """Tell a two-line lettered heading from a lone capital that starts a wrapped line.
 
     The line above must be blank and the title must contain a word. The title line must not read as a reference
-    entry, and the next line of the same block must not carry an entry's venue or pages; citations in the
-    section's own text do not count, so an appendix that opens by citing papers still opens.
+    entry, and nearby lines in the same block must not continue an entry. Allow inline citations in the
+    opening paragraph of a technical appendix.
     """
     above = text[: match.start()].split("\n")
     if len(above) >= 2 and above[-2].strip():
@@ -709,8 +715,20 @@ def _is_letter_line_heading(text: str, match: re.Match[str]) -> bool:
         return False
     if _REFERENCE_ENTRY_MARKER_RE.search(title) or _REFERENCE_ENTRY_TAIL_RE.search(title):
         return False
-    next_line = _NEXT_LINE_RE.match(text, match.end())
-    return not (next_line and _REFERENCE_ENTRY_TAIL_RE.search(next_line.group(1)))
+    # Look for a wrapped author list, title or venue within the same block. Avoid scanning
+    # deep into an appendix where ordinary prose may contain bibliographic citations.
+    pos = match.end()
+    for offset in range(3):
+        following = _NEXT_LINE_RE.match(text, pos)
+        if not following:
+            break
+        line = following.group(1).strip()
+        if not line:
+            break
+        if _REFERENCE_CONTINUATION_RE.search(line) or (offset == 0 and _REFERENCE_ENTRY_TAIL_RE.search(line)):
+            return False
+        pos = following.end()
+    return True
 
 
 def _resolve_lettered_sections(events: list[tuple[int, int, str, str, bool]]) -> list[tuple[int, int, str, str]]:
