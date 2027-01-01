@@ -41,7 +41,7 @@ def test_codex_effort_override_survives_retries_with_images(monkeypatch, tmp_pat
         image.touch()
 
     def fake_run(cmd, **kw):
-        seen.append(cmd)
+        seen.append((cmd, kw["timeout"]))
         if len(seen) == 1:
             raise cli_adapters.subprocess.TimeoutExpired(cmd, kw["timeout"])
         return SimpleNamespace(returncode=0, stdout='{"ok": 1}', stderr="")
@@ -51,7 +51,8 @@ def test_codex_effort_override_survives_retries_with_images(monkeypatch, tmp_pat
     evaluator = create_evaluator("codex:gpt-6.2-sol", reasoning_effort="high")
     assert evaluator.complete_json("s", "u", image_paths=images).parsed == {"ok": 1}
     assert len(seen) == 2
-    for cmd in seen:
+    for cmd, timeout in seen:
+        assert timeout == 600.0
         assert "--ignore-user-config" in cmd
         assert 'model_reasoning_effort="high"' in cmd
         assert [cmd[i + 1] for i, arg in enumerate(cmd) if arg == "-i"] == list(map(str, images))
