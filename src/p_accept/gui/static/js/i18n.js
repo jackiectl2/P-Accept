@@ -115,9 +115,9 @@ const DICT = {
     oralOnlyFilter: "Oral / Award peers only",
 
     secProtocol: "Evaluation Mode & Backend",
-    tokenSave: "Save (Default)",
+    tokenSave: "Save",
     tokenSaveSub: "K=10 · M=1",
-    tokenStandard: "Standard",
+    tokenStandard: "Standard (Default)",
     tokenStandardSub: "K=10 · M=3",
     tokenMin: "Min",
     tokenMinSub: "K=6 · M=1",
@@ -408,9 +408,9 @@ const DICT = {
     oralOnlyFilter: "仅看 Oral / 获奖论文",
 
     secProtocol: "评测模式与后端",
-    tokenSave: "省流（默认）",
+    tokenSave: "省流",
     tokenSaveSub: "K=10 · M=1",
-    tokenStandard: "标准全量",
+    tokenStandard: "标准全量（默认）",
     tokenStandardSub: "K=10 · M=3",
     tokenMin: "极速最小",
     tokenMinSub: "K=6 · M=1",

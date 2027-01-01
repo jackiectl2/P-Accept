@@ -138,11 +138,11 @@ class EvaluationRequest:
     ref_selection: str = "topic_matched"
     accept_rate: float | None = None
     main_page_limit: int | None = None
-    token_mode: str = "save"
+    token_mode: str = "standard"
     k: int | None = None
     permutations: int | None = None
-    model: str = "auto"
-    codex_reasoning_effort: str | None = None
+    model: str = "codex:gpt-6.3-astra"
+    codex_reasoning_effort: str | None = "xhigh"
     ensemble_model: str | None = None
     lang: str = "en"
     vision: bool = True
@@ -180,7 +180,11 @@ class EvaluationRequest:
             if required not in raw:
                 raise GuiError(400, "MISSING_FIELD", f"{required} is required", field=required)
 
-        effort = _opt_str(raw, "codex_reasoning_effort")
+        # The GUI sends null when the user explicitly selects the CLI default.
+        effort = (
+            _opt_str(raw, "codex_reasoning_effort")
+            if "codex_reasoning_effort" in raw else cls.codex_reasoning_effort
+        )
         if effort is not None and effort not in _CODEX_EFFORTS:
             raise GuiError(
                 400,
@@ -214,10 +218,10 @@ class EvaluationRequest:
             ref_selection=_choice(raw, "ref_selection", _REF_SELECTIONS, "topic_matched"),
             accept_rate=_opt_float(raw, "accept_rate", (0.0, 1.0), strict=True),
             main_page_limit=_opt_int(raw, "main_page_limit", (1, 100)),
-            token_mode=_choice(raw, "token_mode", TOKEN_MODES, "save"),
+            token_mode=_choice(raw, "token_mode", TOKEN_MODES, cls.token_mode),
             k=_opt_int(raw, "k", (1, 50)),
             permutations=_opt_int(raw, "permutations", (1, 20)),
-            model=_require_str(raw, "model") if "model" in raw else "auto",
+            model=_require_str(raw, "model") if "model" in raw else cls.model,
             codex_reasoning_effort=effort,
             ensemble_model=_opt_str(raw, "ensemble_model"),
             lang=_choice(raw, "lang", _LANGS, "en"),

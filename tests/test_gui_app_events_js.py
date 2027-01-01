@@ -34,7 +34,7 @@ def _prepare_testable_app_module(tmp_path: Path) -> Path:
         assert boot in lines, f"Expected boot line {boot!r} in app.js"
     lines = [ln for ln in lines if ln.strip() not in _BOOT_LINES]
     lines.append(
-        "export { state, formatJobError, computeStagesProgressPct, "
+        "export { state, buildEvalRequest, formatJobError, computeStagesProgressPct, "
         "applyJobSnapshot, handleJobEvent, renderLive, runPageCheck, selectReferencePool, runPreflight };"
     )
     out = tmp_path / "app_under_test.mjs"
@@ -138,6 +138,23 @@ process.exit(0);
         check=True,
     )
     return json.loads(proc.stdout)
+
+
+def test_new_review_defaults_and_manual_overrides(tmp_path: Path) -> None:
+    result = _run_node_harness(tmp_path, """
+const initial = mod.buildEvalRequest();
+Object.assign(state.form, { model: "auto", codexEffort: "", tokenMode: "save" });
+return { initial, manual: mod.buildEvalRequest() };
+""")
+    initial = result["initial"]
+    assert initial["model"] == "codex:gpt-6.3-astra"
+    assert initial["codex_reasoning_effort"] == "xhigh"
+    assert initial["token_mode"] == "standard"
+    assert initial["k"] is None and initial["permutations"] is None
+    manual = result["manual"]
+    assert manual["model"] == "auto"
+    assert manual["codex_reasoning_effort"] is None
+    assert manual["token_mode"] == "save"
 
 
 def test_page_check_tracks_pool_changes_and_ignores_stale_results(tmp_path: Path) -> None:

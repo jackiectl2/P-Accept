@@ -353,8 +353,14 @@ def test_evaluation_request_strict_validation() -> None:
     from p_accept.gui.contracts import EvaluationRequest, GuiError
 
     req = EvaluationRequest.from_dict({"candidate_id": "f_abc", "venue": "ICLR", "year": 2027})
-    assert req.token_mode == "save"
+    assert (req.model, req.codex_reasoning_effort, req.token_mode) == ("codex:gpt-6.3-astra", "xhigh", "standard")
     assert req.to_dict()["venue"] == "ICLR"
+
+    override = EvaluationRequest.from_dict({
+        "candidate_id": "f_abc", "venue": "ICLR", "model": "auto",
+        "codex_reasoning_effort": None, "token_mode": "save",
+    })
+    assert (override.model, override.codex_reasoning_effort, override.token_mode) == ("auto", None, "save")
 
     for bad_payload in (
         {"candidate_id": "f_abc", "venue": "ICLR", "unknown_field": 1},
@@ -416,6 +422,16 @@ def test_preflight_standard_nonstandard_and_weak_model_gate(gui_env: dict[str, A
     client: _GuiClient = gui_env["client"]
     _, cfg = client.get_json("/api/config")
     cand_id = cfg["prefill"]["candidate_id"]
+
+    status, res = client.post_json("/api/preflight-check", {"candidate_id": cand_id, "venue": "ICLR"})
+    assert status == 200
+    assert res["resolved_model"] == cfg["defaults"]["model"] == "codex:gpt-6.3-astra"
+    assert res["effective_k"] == cfg["defaults"]["k"] == 10
+    assert res["effective_permutations"] == cfg["defaults"]["permutations"] == 3
+    preview = res["cli_preview"]
+    assert preview[preview.index("--model") + 1] == res["resolved_model"]
+    assert preview[preview.index("--token-mode") + 1] == cfg["defaults"]["token_mode"] == "standard"
+    assert preview[preview.index("--codex-reasoning-effort") + 1] == cfg["defaults"]["codex_reasoning_effort"] == "xhigh"
 
     # Standard / save protocol passes without override
     status, res = client.post_json(

@@ -11,12 +11,11 @@ from urllib.parse import parse_qs, unquote, urlparse
 from p_accept import __version__
 from p_accept.gui.contracts import EvaluationRequest, GuiError
 from p_accept.protocol import (
-    DEFAULT_TOKEN_MODE,
-    LOW_TOKEN_MODE_PERMUTATIONS,
     MIN_MODE_K,
     STANDARD_MIN_K,
     STANDARD_MIN_PERMUTATIONS,
     TOKEN_MODES,
+    default_permutations_for_token_mode,
 )
 
 _MAX_JSON_BYTES = 2 * 1024 * 1024
@@ -115,14 +114,15 @@ def _config_payload(ctx: Any) -> dict[str, Any]:
     return {
         "version": __version__,
         "defaults": {
-            "token_mode": DEFAULT_TOKEN_MODE,
+            "token_mode": EvaluationRequest.token_mode,
             "k": STANDARD_MIN_K,
             "min_k": MIN_MODE_K,
-            "permutations": LOW_TOKEN_MODE_PERMUTATIONS,
+            "permutations": default_permutations_for_token_mode(EvaluationRequest.token_mode),
             "standard_permutations": STANDARD_MIN_PERMUTATIONS,
             "token_modes": list(TOKEN_MODES),
             "ref_selection": "topic_matched",
-            "model": "auto",
+            "model": EvaluationRequest.model,
+            "codex_reasoning_effort": EvaluationRequest.codex_reasoning_effort,
             "lang": "en",
             "vision": True,
             "pairwise": True,

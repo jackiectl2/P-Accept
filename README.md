@@ -133,7 +133,9 @@ Kinetix ranked second for novelty but closer to fifth for experiments. The [revi
 
 ## Choose a token mode
 
-**Save is the default.** All three modes evaluate novelty, methodology, experiments, clarity, potential reasons for rejection, and overall contribution.
+**The workbench defaults to Standard** with `codex:gpt-6.3-astra` and `xhigh` reasoning effort. You can change these settings before each review. The standalone CLI defaults to Save with automatic model selection.
+
+All three modes evaluate novelty, methodology, experiments, clarity, potential reasons for rejection, and overall contribution.
 
 | Mode | Papers compared with your draft | How it works |
 |---|---:|---|
