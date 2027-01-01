@@ -13,6 +13,7 @@ Stage 1's headline P(Accept) (Oracle Consensus Merit) or Positioning Verdict.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 import hashlib
 import math
 from pathlib import Path
@@ -329,6 +330,104 @@ def closest_pool(
     return best
 
 
+class PeerLoader:
+    """Check identity and PDF eligibility against an evolving set of excluded papers."""
+
+    def __init__(self, excluded: Iterable[RawPaper], venue: str, *, fetch: bool, min_pages: int):
+        self.venue = venue
+        self.fetch = fetch
+        self.min_pages = min_pages
+        self.seen: set[tuple[str, str]] = set()
+        self.hashes: set[str] = set()
+        self.forbidden_titles: list[set[str]] = []
+        self.openings: list[tuple[str, str]] = []
+        for paper in excluded:
+            path = Path(paper.source_path) if paper.source_path else None
+            meta = read_peer_provenance(path.parent).get(path.name, {}) if path else {}
+            self._register_loaded(paper, meta)
+
+    def distinct(self, record: dict[str, Any]) -> bool:
+        title = str(record.get("title") or "")
+        if _matches_heading(title, self.openings):
+            return False
+        tokens = title_tokens(title)
+        return not (_identity(record) & self.seen) and not any(
+            title_jaccard(tokens, prior) >= 0.8 for prior in self.forbidden_titles
+        )
+
+    def _register_loaded(self, paper: RawPaper, meta: dict[str, Any]) -> None:
+        self.seen.update(_identity(meta))
+        self.seen.update(_identity({"paper_id": paper.paper_id, "title": paper.title}))
+        self.hashes.update((_paper_content_hash(paper), _text_hash(paper)))
+        self.openings.append((_compact(paper.raw_text[:550]), _compact(paper.title)))
+        for s in (paper.title, meta.get("title")):
+            if isinstance(s, str) and s:
+                self.forbidden_titles.append(title_tokens(s))
+
+    def load_paths(
+        self,
+        paths: list[Path],
+        provenance: dict[str, dict],
+        allowed: frozenset[str],
+        *,
+        allowed_years: set[int],
+        allowed_venues: set[str] | None = None,
+        limit: int | None = None,
+        register: bool = True,
+    ) -> list[RawPaper]:
+        loaded: list[RawPaper] = []
+        valid_venues = allowed_venues if allowed_venues is not None else {normalize_venue_name(self.venue)}
+        for path in paths:
+            if limit is not None and len(loaded) >= limit:
+                break
+            meta = provenance.get(path.name, {})
+            tier = str(meta.get("tier") or "").lower()
+            if provenance:
+                if tier not in allowed:
+                    continue
+                if meta.get("venue") and normalize_venue_name(str(meta["venue"])) not in valid_venues:
+                    continue
+                if meta.get("year") and int(meta["year"]) not in allowed_years:
+                    continue
+            elif self.fetch:
+                continue
+            if meta and not self.distinct(meta):
+                continue
+            try:
+                raw_bytes = path.read_bytes()
+            except OSError:
+                continue
+            if not is_valid_pdf(raw_bytes, min_pages=self.min_pages):
+                continue
+            try:
+                paper = blind_pdf_file(path, venue=str(meta.get("venue") or self.venue), label=tier or "oral")
+            except Exception:
+                continue
+            if _paper_content_hash(paper) in self.hashes or _text_hash(paper) in self.hashes:
+                continue
+            if not self.distinct({"paper_id": paper.paper_id, "title": paper.title}):
+                continue
+            if _matches_heading(paper.title, self.openings):
+                continue
+            if meta.get("title"):
+                paper.title = str(meta["title"]).strip()
+            if meta.get("paper_id"):
+                paper.paper_id = str(meta["paper_id"]).strip()
+            if meta.get("award_name"):
+                paper.metadata["award_name"] = str(meta["award_name"])
+            if meta.get("venue"):
+                paper.metadata["source_venue"] = str(meta["venue"])
+            if meta.get("year"):
+                paper.metadata["ref_year"] = int(meta["year"])
+            paper.label = tier or "oral"
+            if not provenance:
+                paper.metadata["tier_unverified"] = True
+            if register:
+                self._register_loaded(paper, meta)
+            loaded.append(paper)
+        return loaded
+
+
 def oral_references(
     candidate: RawPaper,
     first_refs: list[RawPaper],
@@ -347,105 +446,11 @@ def oral_references(
     Never fills shortages with regular posters. Runs relevance gating on the same-field
     non-award slots so domain-adjacent Best Paper ceiling anchors never cause false blocks.
     """
-    seen: set[tuple[str, str]] = set()
-    hashes: set[str] = set()
-    forbidden_titles: list[set[str]] = []
-    openings: list[tuple[str, str]] = []
-    for paper in [candidate, *first_refs]:
-        if paper.source_path:
-            path = Path(paper.source_path)
-            meta = read_peer_provenance(path.parent).get(path.name, {})
-        else:
-            meta = {}
-        seen.update(_identity(meta))
-        seen.update(_identity({"paper_id": paper.paper_id, "title": paper.title}))
-        hashes.update((_paper_content_hash(paper), _text_hash(paper)))
-        openings.append((_compact(paper.raw_text[:550]), _compact(paper.title)))
-        forbidden_titles.extend(
-            title_tokens(s) for s in (paper.title, meta.get("title")) if isinstance(s, str) and s
-        )
-
-    def _distinct(record: dict[str, Any]) -> bool:
-        title = str(record.get("title") or "")
-        if _matches_heading(title, openings):
-            return False
-        tokens = title_tokens(title)
-        return not (_identity(record) & seen) and not any(
-            title_jaccard(tokens, prior) >= 0.8 for prior in forbidden_titles
-        )
-
-    def _register_loaded(paper: RawPaper, meta: dict[str, Any]) -> None:
-        seen.update(_identity(meta))
-        seen.update(_identity({"paper_id": paper.paper_id, "title": paper.title}))
-        hashes.update((_paper_content_hash(paper), _text_hash(paper)))
-        openings.append((_compact(paper.raw_text[:550]), _compact(paper.title)))
-        for s in (paper.title, meta.get("title")):
-            if isinstance(s, str) and s:
-                forbidden_titles.append(title_tokens(s))
-
     min_pages = min_pages_for_venue(venue) if fetch else 5
     norm_venue = normalize_venue_name(venue)
     target_awards = max(0, min(int(award_quota), k))
 
-    def _load_paths(
-        paths: list[Path],
-        provenance: dict[str, dict],
-        allowed: frozenset[str],
-        *,
-        allowed_years: set[int],
-        allowed_venues: set[str] | None = None,
-        limit: int | None = None,
-    ) -> list[RawPaper]:
-        loaded: list[RawPaper] = []
-        valid_venues = allowed_venues if allowed_venues is not None else {norm_venue}
-        for path in paths:
-            if limit is not None and len(loaded) >= limit:
-                break
-            meta = provenance.get(path.name, {})
-            tier = str(meta.get("tier") or "").lower()
-            if provenance:
-                if tier not in allowed:
-                    continue
-                if meta.get("venue") and normalize_venue_name(str(meta["venue"])) not in valid_venues:
-                    continue
-                if meta.get("year") and int(meta["year"]) not in allowed_years:
-                    continue
-            elif fetch:
-                continue
-            if meta and not _distinct(meta):
-                continue
-            try:
-                raw_bytes = path.read_bytes()
-            except OSError:
-                continue
-            if not is_valid_pdf(raw_bytes, min_pages=min_pages):
-                continue
-            try:
-                paper = blind_pdf_file(path, venue=str(meta.get("venue") or venue), label=tier or "oral")
-            except Exception:
-                continue
-            if _paper_content_hash(paper) in hashes or _text_hash(paper) in hashes:
-                continue
-            if not _distinct({"paper_id": paper.paper_id, "title": paper.title}):
-                continue
-            if _matches_heading(paper.title, openings):
-                continue
-            if meta.get("title"):
-                paper.title = str(meta["title"]).strip()
-            if meta.get("paper_id"):
-                paper.paper_id = str(meta["paper_id"]).strip()
-            if meta.get("award_name"):
-                paper.metadata["award_name"] = str(meta["award_name"])
-            if meta.get("venue"):
-                paper.metadata["source_venue"] = str(meta["venue"])
-            if meta.get("year"):
-                paper.metadata["ref_year"] = int(meta["year"])
-            paper.label = tier or "oral"
-            if not provenance:
-                paper.metadata["tier_unverified"] = True
-            _register_loaded(paper, meta)
-            loaded.append(paper)
-        return loaded
+    loader = PeerLoader([candidate, *first_refs], venue, fetch=fetch, min_pages=min_pages)
 
     award_refs: list[RawPaper] = []
     other_refs: list[RawPaper] = []
@@ -459,7 +464,7 @@ def oral_references(
             candidate, venue, ref_year=year, allowed_tiers=PROVISIONAL_TIERS,
             top_k=provisional["tiers"][PROVISIONAL_TOP],
         )
-        matches = [m for m in matches if _distinct(m)]
+        matches = [m for m in matches if loader.distinct(m)]
         if fetch and matches:
             paths = download_preset_peers(
                 provisional, matches, k=k + 3, cache_dir=directory,
@@ -487,7 +492,7 @@ def oral_references(
                 "venue": norm_venue, "year": year, "tier": PROVISIONAL_TOP,
                 "award_name": None,
             }
-        peers = _load_paths(
+        peers = loader.load_paths(
             [path for path in paths if path.name in verified], verified,
             PROVISIONAL_TIERS, allowed_years={year},
         )
@@ -513,7 +518,7 @@ def oral_references(
                     )
                     if aw_preset is None:
                         continue
-                    aw_matches = [p for p in aw_matches if _distinct(p)]
+                    aw_matches = [p for p in aw_matches if loader.distinct(p)]
                     if not aw_matches:
                         continue
                     aw_res = download_preset_peers(
@@ -526,7 +531,7 @@ def oral_references(
                     )
                     prov_now = read_peer_provenance(directory)
                     award_refs.extend(
-                        _load_paths(
+                        loader.load_paths(
                             aw_res["pdf_paths"],
                             prov_now,
                             AWARD_TIERS,
@@ -557,7 +562,7 @@ def oral_references(
                 timeout=15,
             )
             prov_now = read_peer_provenance(directory)
-            return _load_paths(
+            return loader.load_paths(
                 dl_res["pdf_paths"],
                 prov_now,
                 allowed,
@@ -582,7 +587,7 @@ def oral_references(
                 min_required=need_other,
                 allowed_tiers=ORAL_ONLY_TIERS,
             )
-            matches = [p for p in matches if _distinct(p)]
+            matches = [p for p in matches if loader.distinct(p)]
             if len(matches) < need_other and allow_spotlight_fallback:
                 spot_tiers = frozenset({"oral", "spotlight"})
                 preset, matches, used_tiers = search_oral_peers(
@@ -594,7 +599,7 @@ def oral_references(
                     min_required=need_other,
                     allowed_tiers=spot_tiers,
                 )
-                matches = [p for p in matches if _distinct(p)]
+                matches = [p for p in matches if loader.distinct(p)]
             if len(matches) < need_other and allow_spotlight_fallback:
                 # Target venue lacks enough Oral/Spotlight peers (e.g., ISCA, MICRO, ASPLOS, HPCA, OSDI, SOSP):
                 # first expand Best Papers & Nominees across target venue (2 years) + nearest sister venues!
@@ -605,7 +610,7 @@ def oral_references(
                 need_other = max(0, k - len(award_refs))
                 # Re-filter after award expansion and load any matched target-venue Oral/Spotlight
                 # peers before sister-venue or main-track fallbacks can overwrite `matches`.
-                matches = [p for p in matches if _distinct(p)]
+                matches = [p for p in matches if loader.distinct(p)]
                 if need_other > 0 and preset is not None and matches:
                     other_refs.extend(_download_and_load(preset, matches, used_tiers, need_other))
                 matches = []
@@ -619,7 +624,7 @@ def oral_references(
                             candidate, sis, ref_year=year, top_k=max(24, need_other * 3),
                             allow_spotlight_fallback=False, min_required=1, allowed_tiers=ORAL_ONLY_TIERS,
                         )
-                        s_matches = [p for p in s_matches if _distinct(p)]
+                        s_matches = [p for p in s_matches if loader.distinct(p)]
                         if s_preset is not None and s_matches:
                             other_refs.extend(_download_and_load(s_preset, s_matches, s_tiers, rem_sis))
                 need_other = max(0, k - len(award_refs))
@@ -635,7 +640,7 @@ def oral_references(
                         min_required=need_other - len(other_refs),
                         allowed_tiers=MAIN_TIERS,
                     )
-                    matches = [p for p in matches if _distinct(p)]
+                    matches = [p for p in matches if loader.distinct(p)]
             if need_other > len(other_refs) and preset is not None and len(matches) >= (need_other - len(other_refs)):
                 rem = need_other - len(other_refs)
                 if other_refs:
@@ -652,7 +657,7 @@ def oral_references(
                     )
                     prov_now = read_peer_provenance(directory)
                     other_refs.extend(
-                        _load_paths(
+                        loader.load_paths(
                             res["pdf_paths"],
                             prov_now,
                             used_tiers,
@@ -665,7 +670,7 @@ def oral_references(
         allowed_all = (TOP_TIER_FALLBACK | MAIN_TIERS) if allow_spotlight_fallback else ORAL_TIERS
         local_venues = {norm_venue, *(normalize_venue_name(s) for s in SISTER_VENUES.get(norm_venue.lower(), ()))}
         if target_awards > 0 and prov_local:
-            award_refs = _load_paths(
+            award_refs = loader.load_paths(
                 paths,
                 prov_local,
                 AWARD_TIERS,
@@ -673,7 +678,7 @@ def oral_references(
                 allowed_venues=local_venues,
                 limit=max(target_awards, AWARD_ONLY_VENUE_QUOTA),
             )
-        other_refs = _load_paths(
+        other_refs = loader.load_paths(
             paths,
             prov_local,
             allowed_all - AWARD_TIERS if prov_local else allowed_all,
@@ -724,14 +729,36 @@ def oral_references(
         else audit_reference_pool(candidate, [], required_k=0, min_pages=min_pages)
     )
     selected_refs = [*award_refs[:target_awards], *other_pool.valid_refs[:need_other]]
-    if not award_refs and not any(p.label in TOP_TIER_FALLBACK for p in selected_refs):
-        selected_refs = []
+    combined = audit_oral_cohort(
+        candidate, selected_refs, k=k, min_pages=min_pages, provenance=provenance, other_pool=other_pool,
+    )
+    cohort_tier, _, _ = cohort_tier_summary([r.label for r in combined.valid_refs])
+    return combined, cohort_tier
+
+
+def audit_oral_cohort(
+    candidate: RawPaper,
+    refs: list[RawPaper],
+    *,
+    k: int,
+    min_pages: int,
+    provenance: dict[str, dict],
+    other_pool: PoolAuditResult | None = None,
+) -> PoolAuditResult:
+    """Use the same peer checks for initial selection, retry, and replacement."""
+    if not any(p.label in TOP_TIER_FALLBACK | PROVISIONAL_TIERS for p in refs):
+        refs = []
     combined = audit_reference_pool(
-        candidate, selected_refs, required_k=k, min_pages=min_pages, peer_provenance=provenance
+        candidate, refs, required_k=k, min_pages=min_pages, peer_provenance=provenance
     )
     # Gate relevance on the same-field non-award slots when awards are present as ceiling anchors,
     # so domain-adjacent Best Papers never cause false low-relevance blocks.
-    if award_refs and other_pool.valid_refs:
+    others = [p for p in refs if p.label != "award"]
+    if others and len(others) < len(refs):
+        if other_pool is None:
+            other_pool = audit_reference_pool(
+                candidate, others, required_k=len(others), min_pages=min_pages, peer_provenance=provenance
+            )
         combined.low_relevance = other_pool.low_relevance
         if not other_pool.low_relevance:
             combined.issues = [
@@ -740,5 +767,4 @@ def oral_references(
                 if "topic similarity" not in iss.lower()
                 and "same-field relevance check" not in iss.lower()
             ]
-    cohort_tier, _, _ = cohort_tier_summary([r.label for r in combined.valid_refs])
-    return combined, cohort_tier
+    return combined

@@ -1823,3 +1823,201 @@ def test_subscription_close_unblocks_get_and_shutdown_closes_broker(
     assert payload.get("ok") is True
     assert close_calls == ["closed"]
     assert ctx.shutdown_event.is_set()
+
+
+@pytest.mark.parametrize("with_cache", [False, True])
+def test_stage_a_recovery_preserves_original_manifest_and_cache(gui_env, monkeypatch, with_cache):
+    from p_accept.gui.runner import SubprocessRunner
+    from p_accept.gui.server import build_app_context
+
+    client, ctx = gui_env["client"], gui_env["ctx"]
+    paths = []
+    cache = b'{"cache_key":"first"}\n' if with_cache else b""
+    manifest = b'{"version":1,"stage_1":[{"paper_id":"p1"}]}'
+
+    def fake_start(runner):
+        args = runner._cmd
+        folder = runner._progress_file.parent
+        paths.append(folder)
+        if len(paths) == 1:
+            (folder / "eval_resume.json").write_bytes(manifest)
+            if cache:
+                (folder / "eval_cache.jsonl").write_bytes(cache)
+            runner._progress_file.write_text('{"stage":"stage_a","state":"running"}\n')
+            runner._on_exit(1, "timeout")
+        else:
+            assert "--resume-stage-a" in args
+            assert args[args.index("--candidate") + 1] == str(gui_env["candidate"])
+            assert (folder / "eval_cache.jsonl").read_bytes() == cache
+            assert (folder / "eval_resume.json").read_bytes() == manifest
+            (folder / "eval_cache.jsonl").write_bytes(b'{"cache_key":"second"}\n')
+            (folder / "report.json").write_bytes(EXAMPLE_CLM.read_bytes())
+            runner._on_exit(0, "")
+
+    monkeypatch.setattr(SubprocessRunner, "start", fake_start)
+    status, created = client.post_json("/api/jobs", {"candidate_id": ctx.prefill["candidate_id"], "venue": "ICLR"})
+    assert status == 202
+    job_id = created["job_id"]
+    first = ctx.jobs.get_job(job_id)
+    assert first["resume_stage"] == "stage_a" and first["can_resume"]
+    assert first["state"] == "failed" and first["error"]["message"] == "timeout"
+    restarted = build_app_context(ctx.config)
+    try:
+        restored = restarted.jobs.get_job(job_id)
+        assert restored["request"]["candidate_id"] != first["request"]["candidate_id"]
+        assert restored["can_resume"] and len(paths) == 1
+        resumed = restarted.jobs.resume(job_id)
+        assert restarted.jobs.get_job(resumed["job_id"])["state"] == "succeeded"
+        assert paths[0] != paths[1]
+        assert (paths[0] / "eval_resume.json").read_bytes() == manifest
+        if cache:
+            assert (paths[0] / "eval_cache.jsonl").read_bytes() == cache
+        else:
+            assert not (paths[0] / "eval_cache.jsonl").exists()
+        # Even another running GUI for this workspace cannot submit the same checkpoint twice.
+        assert client.post_json(f"/api/jobs/{job_id}/resume", {})[0] == 409
+    finally:
+        restarted.jobs.shutdown()
+
+
+def test_stage2_partial_recovers_from_legacy_report_and_repeated_failure(gui_env, monkeypatch):
+    from p_accept.gui.runner import SubprocessRunner
+    from p_accept.gui.server import build_app_context
+
+    client, ctx = gui_env["client"], gui_env["ctx"]
+    paths = []
+    report = json.loads(EXAMPLE_CLM.read_bytes())
+    report["oral_comparison"] = {"status": "failed", "error_type": "RuntimeError", "error_message": "Timed out"}
+    original = json.dumps(report).encode()
+
+    def fake_start(runner):
+        args = runner._cmd
+        folder = runner._progress_file.parent
+        paths.append(folder)
+        if len(paths) == 1:
+            (folder / "eval_cache.jsonl").write_bytes(b'{"cache_key":"first"}\n')
+        else:
+            assert "--resume-stage-c" not in args and "--resume-stage-a" not in args
+            src = Path(args[args.index("--resume-stage-2") + 1])
+            assert src == paths[-2] / "report.json"
+            assert (folder / "eval_cache.jsonl").read_bytes() == (src.parent / "eval_cache.jsonl").read_bytes()
+            assert (folder / "stage1_report.json").read_bytes() == original
+            with (folder / "eval_cache.jsonl").open("ab") as f:
+                f.write(b'{"cache_key":"extra"}\n')
+        runner._progress_file.write_text(
+            '{"stage":"stage_a","state":"completed","message":"Original dossiers"}\n'
+            '{"stage":"stage_2","state":"running"}\n'
+            '{"stage":"stage_a","state":"running","message":"Nested Stage A"}\n'
+            '{"stage":"stage_c1","state":"failed","message":"Nested Stage C"}\n'
+            '{"stage":"stage_2","state":"failed"}\n'
+            '{"stage":"pdf_render","state":"running"}\n'
+            '{"stage":"pdf_render","state":"completed"}\n'
+        )
+        (folder / "report.json").write_bytes(original if len(paths) <= 2 else EXAMPLE_CLM.read_bytes())
+        runner._on_exit(0, "")
+
+    monkeypatch.setattr(SubprocessRunner, "start", fake_start)
+    status, created = client.post_json("/api/jobs", {"candidate_id": ctx.prefill["candidate_id"], "venue": "ACL"})
+    assert status == 202
+    job_id = created["job_id"]
+    first = ctx.jobs.get_job(job_id)
+    assert first["state"] == "partial" and first["current_stage"] == "stage_2"
+    assert first["can_resume"] and first["resume_stage"] == "stage_2"
+    assert first["error"] == {"code": "STAGE_2_FAILED", "message": "Timed out"}
+    assert first["report_id"] and first["artifacts"]["json_id"]
+    assert first["progress_pct"] == 91.7
+    assert next(s for s in first["stages"] if s["id"] == "stage_a")["message"] == "Original dossiers"
+    assert next(s for s in first["stages"] if s["id"] == "stage_c1")["state"] == "completed"
+    events = ctx.broker.history(job_id)[0]
+    nested = [ev for ev in events if ev.get("message", "").startswith("Nested")]
+    assert [(ev["stage"], ev["state"]) for ev in nested] == [("stage_2", "running")] * 2
+    terminal = events[-1]
+    assert terminal["kind"] == "artifact" and terminal["state"] == "partial" and terminal["can_resume"]
+    assert terminal["report_id"] == first["report_id"]
+    restarted = build_app_context(ctx.config)
+    try:
+        restored = restarted.jobs.get_job(job_id)
+        assert restored["state"] == "partial" and restored["can_resume"] and restored["report_id"]
+        assert restarted.reports.get_report(restored["report_id"])["payload"]["oral_comparison"]["status"] == "failed"
+        second_id = restarted.jobs.resume(job_id)["job_id"]
+        assert restarted.jobs.get_job(second_id)["resume_stage"] == "stage_2"
+        third_id = restarted.jobs.resume(second_id)["job_id"]
+        assert restarted.jobs.get_job(third_id)["state"] == "succeeded"
+        assert (paths[0] / "report.json").read_bytes() == original
+        assert (paths[0] / "eval_cache.jsonl").read_bytes() == b'{"cache_key":"first"}\n'
+        assert not restarted.jobs.get_job(job_id)["can_resume"]
+    finally:
+        restarted.jobs.shutdown()
+
+
+def test_stage2_interrupt_uses_snapshot_and_rejects_unsafe_recovery(gui_env, monkeypatch):
+    from p_accept.gui.runner import SubprocessRunner
+    from p_accept.gui.server import build_app_context
+
+    client, ctx = gui_env["client"], gui_env["ctx"]
+    calls = []
+
+    def fake_start(runner):
+        folder = runner._progress_file.parent
+        calls.append(folder)
+        (folder / "stage1_report.json").write_bytes(EXAMPLE_CLM.read_bytes())
+        (folder / "eval_cache.jsonl").write_bytes(b'{"cache_key":"first"}\n')
+        runner._progress_file.write_text(
+            '{"stage":"stage_2","state":"running"}\n'
+            '{"stage":"stage_b","state":"running"}\n'
+        )
+        runner._on_exit(1, "interrupted")
+
+    monkeypatch.setattr(SubprocessRunner, "start", fake_start)
+    _, created = client.post_json("/api/jobs", {"candidate_id": ctx.prefill["candidate_id"], "venue": "ACL"})
+    job_id = created["job_id"]
+    assert ctx.jobs.get_job(job_id)["resume_stage"] == "stage_2"
+    folder = calls[0]
+    (folder / "eval_resume.json").symlink_to(folder / "stage1_report.json")
+    assert client.post_json(f"/api/jobs/{job_id}/resume", {})[0] == 409
+    (folder / "eval_resume.json").unlink()
+    meta = folder / "gui_resume.json"
+    value = json.loads(meta.read_bytes())
+    value["inputs"]["candidate_id"] = str(EXAMPLE_CLM.parent.parent / "pyproject.toml")
+    meta.write_text(json.dumps(value))
+    restarted = build_app_context(ctx.config)
+    try:
+        assert not restarted.jobs.list_jobs() and len(calls) == 1
+    finally:
+        restarted.jobs.shutdown()
+
+
+def test_stage2_cancel_drains_progress_before_resume_and_hides_secrets(gui_env, monkeypatch):
+    from p_accept.gui.runner import SubprocessRunner
+
+    client, ctx = gui_env["client"], gui_env["ctx"]
+    folders = []
+
+    def fake_start(runner):
+        folder = runner._progress_file.parent
+        folders.append(folder)
+        if len(folders) == 1:
+            (folder / "stage1_report.json").write_bytes(EXAMPLE_CLM.read_bytes())
+            (folder / "eval_cache.jsonl").write_bytes(b'{"cache_key":"first"}\n')
+            runner._on_line("[Stage 2] Authorization: Bearer fake_private_value")
+            runner._progress_file.write_text(
+                '{"stage":"stage_2","state":"running"}\n'
+                '{"stage":"stage_c1","state":"running","message":"token=mock_secret"}\n'
+            )
+        else:
+            args = runner._cmd
+            assert Path(args[args.index("--resume-stage-2") + 1]) == folders[0] / "stage1_report.json"
+            (folder / "report.json").write_bytes(EXAMPLE_CLM.read_bytes())
+            runner._on_exit(0, "")
+
+    monkeypatch.setattr(SubprocessRunner, "start", fake_start)
+    _, created = client.post_json("/api/jobs", {"candidate_id": ctx.prefill["candidate_id"], "venue": "ACL"})
+    job_path = "/api/jobs/" + created["job_id"]
+    status, cancelled = client.post_json(job_path + "/cancel", {})
+    assert status == 200 and cancelled["state"] == "cancelled"
+    assert cancelled["resume_stage"] == "stage_2"
+    saved = (folders[0] / "gui_resume.json").read_text()
+    for key in ("fake_private_value", "mock_secret"):
+        assert key not in saved and key not in json.dumps(ctx.broker.history(created["job_id"])[0])
+    status, resumed = client.post_json(job_path + "/resume", {})
+    assert status == 202 and ctx.jobs.get_job(resumed["job_id"])["state"] == "succeeded"

@@ -145,7 +145,19 @@ All three modes evaluate novelty, methodology, experiments, clarity, potential r
 
 Ask your agent to use **Min** for a first look or add `--token-mode standard` for a more thorough check. Actual token use depends on the papers, model, and cache. Strong submissions can trigger a second comparison with award or oral papers. Add `--no-oral` to skip it.
 
-If Stage C fails with caching enabled, choose **Live Run → Resume from checkpoint** in the same workbench session. The new job copies the failed job's checkpoint and reuses its settings. For the CLI, repeat the original `evaluate` command with `--resume-stage-c --checkpoint <copy-of-cache.jsonl>` and a new output path. Keep the original manuscript and local peers. Recovery stops if the initial Stage A/B results cannot be reused. Remaining requests, including retries and any optional second comparison, may incur charges.
+### Resuming interrupted reviews
+
+In this fork each Codex attempt defaults to a 20-minute timeout. The adapter tries up to three times by default. With caching enabled, reopen the same workbench workspace and choose **Reviews you can resume** in the configuration view. Inspect the run and select the stage to resume. The workbench copies the checkpoint into a new job and preserves the original report. Remaining calls may consume quota.
+
+| Interruption | Recovery | Extra CLI flag |
+| --- | --- | --- |
+| First-round Stage A | Fill missing dossiers and reuse valid ones | `--resume-stage-a` |
+| First-round Stage C | Verify the existing A/B cache and stop if incomplete | `--resume-stage-c` |
+| Any part of Stage 2 | Restore the first-round result and reuse matching second-round calls. A failed Stage 2 shows partial success | `--resume-stage-2 path/to/report.json` |
+
+For CLI recovery, specify a dedicated `--checkpoint path/to/job/eval_cache.jsonl` on the first `evaluate` call. Keep the manuscript, original evaluation settings, local papers, cache and adjacent `eval_resume.json`. Resume with the same command, the appropriate flag and a fresh `--out` path. If Stage 2 stopped before the final report was written, pass the adjacent `stage1_report.json`. Keep these artifacts private.
+
+If a single reference repeatedly times out or fails dossier validation, each round allows one audited replacement. Local spares take priority. Automatic discovery may also consult the venue catalog. Manual folders stay local. The cohort is blinded again and replacements are logged. Manuscript failures, quota limits and authentication errors do not trigger substitutions.
 
 ## How it works
 

@@ -7,6 +7,7 @@ import copy
 import hashlib
 import json
 import shutil
+import subprocess
 import sys
 import tempfile
 import unicodedata
@@ -72,6 +73,7 @@ from p_accept.oral import (
     AWARD_QUOTA,
     ORAL_K,
     STAGE2_RECENCY_MULTIPLIER,
+    audit_oral_cohort,
     classify_oral_standing,
     cohort_tier_summary,
     eligible as oral_eligible,
@@ -97,7 +99,6 @@ from p_accept.presets import (
 from p_accept.ranking import (
     DIMENSIONS,
     DIMENSIONS_V2,
-    V41_CORE_DIMENSIONS,
     V41_SAVE_DIM_PERMS,
     ComparativeRankResult,
     DirectPairwiseResult,
@@ -127,6 +128,8 @@ from p_accept.protocol import (
     normalize_token_mode,
     validate_protocol_args,
 )
+from p_accept.recovery import PeerFailure, RecoveryError, ReviewRecovery, failure_reason
+from p_accept.replacement import find_replacement
 from p_accept.report import format_report_markdown
 from p_accept.resources import bundled_path
 from p_accept.rubric import (
@@ -520,6 +523,7 @@ def _run_single_model_stages(
     visibility_by_pid: dict[str, dict[str, Any]] | None = None,
     active_dims: tuple[str, ...] | None = None,
     dim_perm_limits: dict[str, int] | None = None,
+    stage_prefix: str = "",
 ) -> tuple[TechnicalDossier, list[TechnicalDossier], Any]:
     """Run parallel Stage A dossiers and Stage B blind multi-permutation ranking for one evaluator."""
     ev = evaluator if evaluator is not None else create_evaluator(model_spec)
@@ -532,20 +536,32 @@ def _run_single_model_stages(
 
     def _run_stage_a_job(job: tuple[str, str, list[str] | None]) -> TechnicalDossier:
         pid, txt, imgs = job
-        return extract_dossier(
-            pid,
-            txt,
-            ev,
-            checkpoint=ckpt,
-            prompt_version=prompt_ver,
-            image_paths=imgs,
-            visibility_override=(visibility_by_pid or {}).get(pid),
-        )
+        try:
+            return extract_dossier(
+                pid,
+                txt,
+                ev,
+                checkpoint=ckpt,
+                prompt_version=prompt_ver,
+                image_paths=imgs,
+                visibility_override=(visibility_by_pid or {}).get(pid),
+            )
+        except (RuntimeError, ValueError, TimeoutError, subprocess.TimeoutExpired) as exc:
+            reason = failure_reason(exc)
+            if pid == cand.paper_id or not reason:
+                raise
+            raise PeerFailure(pid, reason) from exc
 
     dossiers_by_id: dict[str, TechnicalDossier] = {}
+    failures: list[PeerFailure] = []
     if workers <= 1 or len(all_jobs) <= 1:
         for job in all_jobs:
-            dossiers_by_id[job[0]] = _run_stage_a_job(job)
+            try:
+                dossiers_by_id[job[0]] = _run_stage_a_job(job)
+            except PeerFailure as exc:
+                failures.append(exc)
+                if len(failures) > 1:
+                    break
     else:
         fanout_jobs = all_jobs
         # Warm up Stage A shared system-prompt KV prefix on the candidate before parallel peers.
@@ -556,7 +572,14 @@ def _run_single_model_stages(
             futs = {ex.submit(_run_stage_a_job, job): job[0] for job in fanout_jobs}
             for fut in as_completed(futs):
                 pid = futs[fut]
-                dossiers_by_id[pid] = fut.result()
+                try:
+                    dossiers_by_id[pid] = fut.result()
+                except PeerFailure as exc:
+                    failures.append(exc)
+    if len(failures) > 1:
+        raise RuntimeError("Multiple reference extractions failed. Keeping the original pool.")
+    if failures:
+        raise failures[0]
 
     cand_dossier = dossiers_by_id[cand.paper_id]
     ref_dossiers = [dossiers_by_id[r.paper_id] for r in refs]
@@ -565,6 +588,9 @@ def _run_single_model_stages(
         stages = {str(t.get("stage") or "stage_a") for t in pending}
         pending_stage = next(iter(stages)) if len(stages) == 1 else "stage_a"
         raise SubagentTasksPending(pending_stage, pending)
+    progress.emit_stage("stage_a", "completed", f"{stage_prefix}Stage A dossiers completed",
+                        completed=len(all_jobs), total=len(all_jobs), unit="papers")
+    progress.emit_stage("stage_b", "running", f"{stage_prefix}Running blind multi-permutation ranking")
     rank_res = run_comparative_ranking(
         cand_dossier,
         ref_dossiers,
@@ -796,14 +822,14 @@ def _run_blind_cohort_pipeline(
             else "joint 6-dim"
         )
         print(
-            f"{stage_prefix}[2/4] Running Stage B blind multi-permutation ranking "
+            f"{stage_prefix}Stage B configuration "
             f"(K={len(refs)}, M={permutations}, {dim_mode}, workers={workers})..."
         )
         progress.emit_stage(
             "stage_a",
             "running",
             "Verifying Stage A/B checkpoints (no inference)" if resume_stage_c
-            else f"{stage_prefix}Running Stage A dossier extraction & Stage B ranking",
+            else f"{stage_prefix}Running Stage A dossier extraction",
             total=1 + len(refs),
             unit="papers",
         )
@@ -830,6 +856,7 @@ def _run_blind_cohort_pipeline(
                 evaluator=evaluator,
                 visibility_by_pid=visibility_by_pid,
                 dim_perm_limits=dim_perm_limits,
+                stage_prefix=stage_prefix,
             )
             per_model_results.append((m_spec, c_dos, r_res))
             if not primary_ref_dossiers:
@@ -837,7 +864,6 @@ def _run_blind_cohort_pipeline(
 
     primary_dossier = per_model_results[0][1]
     ensemble_rank = aggregate_rank_results([r for _, _, r in per_model_results])
-    progress.emit_stage("stage_a", "completed", f"{stage_prefix}Stage A dossiers completed")
     progress.emit_stage("stage_b", "completed", f"{stage_prefix}Stage B ranking completed")
 
     if post_stage_b_sanity is not None:
@@ -974,6 +1000,60 @@ def _run_blind_cohort_pipeline(
     return primary_dossier, ensemble_rank, per_model_results, pairwise_res
 
 
+def _run_with_spare(
+    *, recovery: ReviewRecovery | None, pool: PoolAuditResult, directory: Path, fetch: bool,
+    ref_venue: str, year: int, stage: str, args: argparse.Namespace, excluded: list[RawPaper],
+    refs: list[RawPaper], cand: RawPaper, **kwargs: Any,
+) -> tuple[TechnicalDossier, Any, list[tuple[str, TechnicalDossier, Any]], DirectPairwiseResult | None]:
+    """Freeze each cohort before inference and allow one audited substitution before ranking."""
+    if recovery is not None:
+        recovery.pin(stage, refs)
+    try:
+        return _run_blind_cohort_pipeline(cand=cand, refs=refs, **kwargs)
+    except PeerFailure as exc:
+        if recovery is None or any(row["stage"] == stage for row in recovery.replacements):
+            raise
+        index = next(i for i, ref in enumerate(refs) if ref.paper_id == exc.paper_id)
+        failed = refs[index]
+        top = stage == "stage_2"
+        selection = getattr(args, "ref_selection", "topic_matched")
+        spare = find_replacement(
+            cand, refs, failed, stage=stage, directory=directory, venue=ref_venue, year=year,
+            fetch=fetch, excluded=excluded, ref_selection=selection,
+            comparison_preset=None if top else getattr(args, "comparison_preset", None),
+        )
+        if spare is None:
+            raise
+        updated = refs.copy()
+        updated[index] = spare
+        provenance = read_peer_provenance(directory)
+        min_pages = min_pages_for_venue(ref_venue) if fetch else (5 if top else MIN_PEER_PAGES)
+        if top:
+            audit = audit_oral_cohort(cand, updated, k=len(refs), min_pages=min_pages, provenance=provenance)
+        else:
+            audit = audit_reference_pool(cand, updated, required_k=len(refs), min_pages=min_pages,
+                                         ref_selection=selection, peer_provenance=provenance)
+            enrich_peer_tiers_from_presets(audit.peer_audits, ref_venue, ref_year=year, target_year=args.year)
+        if len(audit.valid_refs) != len(refs) or audit.low_relevance:
+            raise
+        refs[:] = updated
+        pool.valid_refs = refs
+        pool.peer_audits = audit.peer_audits
+        pool.mean_topic_similarity = audit.mean_topic_similarity
+        pool.min_topic_similarity = audit.min_topic_similarity
+        sanity = kwargs.get("post_stage_b_sanity")
+        if sanity is not None:
+            sanity["peer_audits"] = audit.peer_audits
+        recovery.replacements.append({
+            "stage": stage, "failed_paper_id": failed.paper_id, "replacement_paper_id": spare.paper_id,
+            "reason": exc.reason,
+        })
+        recovery.pin(stage, refs)
+        print(f"[{stage}] Reference replaced after {exc.reason}. Rechecking the blinded cohort.")
+    # Recompute the common budget, blinded inputs and all cohort-dependent cache keys.
+    return _run_blind_cohort_pipeline(cand=cand, refs=refs, **kwargs)
+
+
 def _resolve_permutations(args: Any, token_mode: str | None = None) -> int:
     """Resolve effective blind permutation count M from CLI args and token_mode."""
     mode = normalize_token_mode(
@@ -985,6 +1065,7 @@ def _resolve_permutations(args: Any, token_mode: str | None = None) -> int:
 
 def _run_stage2_oral_cohort(
     *,
+    recovery: ReviewRecovery | None = None,
     args: argparse.Namespace,
     cand: RawPaper,
     cand_path: Path,
@@ -1049,17 +1130,22 @@ def _run_stage2_oral_cohort(
         unit="peers",
     )
     try:
-        pool, cohort_tier = oral_references(
-            cand,
-            stage1_refs,
-            ref_venue,
-            prior_yr,
-            directory=oral_dir,
-            fetch=fetch,
-            k=oral_k,
-            award_quota=award_quota,
-            allow_spotlight_fallback=True,
-        )
+        pool = recovery.restore(
+            "stage_2", oral_dir, cand, venue=ref_venue, k=oral_k,
+            min_pages=min_pages_for_venue(ref_venue) if fetch else 5,
+        ) if recovery else None
+        if pool is None:
+            pool, _ = oral_references(
+                cand,
+                stage1_refs,
+                ref_venue,
+                prior_yr,
+                directory=oral_dir,
+                fetch=fetch,
+                k=oral_k,
+                award_quota=award_quota,
+                allow_spotlight_fallback=True,
+            )
         if len(pool.valid_refs) < oral_k or pool.low_relevance:
             print(
                 f"[Stage 2] Only {len(pool.valid_refs)}/{oral_k} relevant disjoint top-tier peers available "
@@ -1075,15 +1161,10 @@ def _run_stage2_oral_cohort(
             }
 
         oral_refs = pool.valid_refs[:oral_k]
-        oral_audits = pool.peer_audits[:oral_k]
-        tier_counts: dict[str, int] = {}
-        for r in oral_refs:
-            t = str(r.label or "oral").lower()
-            tier_counts[t] = tier_counts.get(t, 0) + 1
-        cohort_tier, label_en, label_zh = cohort_tier_summary([r.label for r in oral_refs])
-        mix_en = format_basket_mix(tier_counts, zh=False)
-        mix_zh = format_basket_mix(tier_counts, zh=True)
-        _, oral_rank, oral_per_model, oral_pw = _run_blind_cohort_pipeline(
+        _, label_en, _ = cohort_tier_summary([r.label for r in oral_refs])
+        _, oral_rank, oral_per_model, oral_pw = _run_with_spare(
+            recovery=recovery, pool=pool, directory=oral_dir, fetch=fetch, ref_venue=ref_venue,
+            year=prior_yr, stage="stage_2", args=args, excluded=stage1_refs,
             cand=cand,
             cand_path=cand_path,
             refs=oral_refs,
@@ -1108,16 +1189,27 @@ def _run_stage2_oral_cohort(
             token_mode=token_mode,
             evaluators_by_spec=evaluators_by_spec,
         )
+        oral_audits = pool.peer_audits[:oral_k]
+        tier_counts: dict[str, int] = {}
+        for r in oral_refs:
+            t = str(r.label or "oral").lower()
+            tier_counts[t] = tier_counts.get(t, 0) + 1
+        cohort_tier, label_en, label_zh = cohort_tier_summary([r.label for r in oral_refs])
+        mix_en = format_basket_mix(tier_counts, zh=False)
+        mix_zh = format_basket_mix(tier_counts, zh=True)
     except SubagentTasksPending:
         raise
-    except (OSError, RuntimeError, ValueError) as exc:
+    except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
         print(
             f"[Stage 2] Top-tier cohort assessment failed ({type(exc).__name__}: {exc}). "
             "Keeping Stage 1 report unchanged.",
             file=sys.stderr,
         )
-        progress.emit_stage("stage_2", "failed", f"Stage 2 failed: {type(exc).__name__}")
-        return {"status": "failed", "error_type": type(exc).__name__}
+        reason = exc.reason if isinstance(exc, PeerFailure) else failure_reason(exc)
+        detail = reason or type(exc).__name__
+        message = f"Stage 2 failed ({detail}). Stage 1 report preserved."
+        progress.emit_stage("stage_2", "failed", message)
+        return {"status": "failed", "error_type": type(exc).__name__, "error_message": message}
 
     overall_pct = float(oral_rank.dim_percentiles.get("overall", 0.5))
     accepted_score = recency_adjusted_score(overall_pct, recency_offset)
@@ -1497,6 +1589,14 @@ def _evaluation_output_paths(args: argparse.Namespace, cand_path: Path) -> tuple
 
 def cmd_evaluate(args: argparse.Namespace) -> int:
     try:
+        return _evaluate(args)
+    except RecoveryError as exc:
+        print(f"Cannot resume review: {exc}", file=sys.stderr)
+        return 2
+
+
+def _evaluate(args: argparse.Namespace) -> int:
+    try:
         args = _resolve_reference_args(args)
     except ValueError as exc:
         print(exc, file=sys.stderr)
@@ -1574,7 +1674,18 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
 
     cand_path = Path(args.candidate)
     try:
-        md_out, _, _ = _evaluation_output_paths(args, cand_path)
+        outputs = _evaluation_output_paths(args, cand_path)
+        md_out = outputs[0]
+        recovery = ReviewRecovery(args, cand_path)
+        if recovery.manifest:
+            protected = [Path(args.checkpoint), recovery.manifest, recovery.snapshot]
+            if getattr(args, "resume_stage_2", None):
+                protected.append(Path(args.resume_stage_2))
+            for output in filter(None, outputs):
+                for original in protected:
+                    if output.resolve() == original.resolve():
+                        raise RecoveryError("Choose a new --out path separate from the checkpoint and prior report.")
+                    _check_report_output(output, original)
     except ValueError as exc:
         progress.emit_stage("preflight", "failed", str(exc))
         print(exc, file=sys.stderr)
@@ -1607,15 +1718,15 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
     progress.emit_stage("peers", "running", f"Assembling reference pool for {args.ref_venue} ({prior_yr})")
     comparison_preset = args.comparison_preset
     resume_stage_c = bool(getattr(args, "resume_stage_c", False))
-    if resume_stage_c and (args.no_cache or not args.checkpoint or not Path(args.checkpoint).is_file()):
-        print("Stage C resume requires the original checkpoint file.", file=sys.stderr)
-        return 2
+    reuse_peers = resume_stage_c or bool(recovery.data.get("stage_1"))
     auto_fetched = False
     if args.refs_dir:
         refs_dir = Path(args.refs_dir)
     else:
         auto_fetched = True
-        catalog_yr = _auto_fetch_ref_year(args.ref_venue, prior_yr)
+        catalog_yr = recovery.data.get("reference_year") or (
+            (recovery.saved_report or {}).get("ref_year") or _auto_fetch_ref_year(args.ref_venue, prior_yr)
+        )
         if catalog_yr != prior_yr:
             print(
                 f"[0/4] No {args.ref_venue} {prior_yr} preset catalog; using the {catalog_yr} "
@@ -1628,8 +1739,8 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
         if not eff_topic and ref_selection == "topic_matched":
             eff_topic = extract_candidate_topic_query(cand, max_terms=5)
         query_text = (cand.abstract or cand.raw_text) if ref_selection == "topic_matched" else ""
-        if resume_stage_c:
-            print(f"[0/4] Reusing local peers in {refs_dir} for Stage C resume.")
+        if reuse_peers:
+            print(f"[0/4] Reusing local peers in {refs_dir} for resume.")
         elif comparison_preset:
             print(
                 f"[0/4] Fetching {required_k} matched {comparison_preset['venue']} "
@@ -1653,10 +1764,16 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
         if pinned_limit is not None and not comparison_preset:
             _pin_venue_page_limit(refs_dir, args.venue, args.year, pinned_limit)
 
-    pool_audit = _load_stage1_pool(
-        cand, refs_dir, venue=args.ref_venue, k=max(0, eff_k), ref_selection=ref_selection,
-        seed=args.seed, auto_fetched=auto_fetched, comparison_preset=comparison_preset,
+    recovery.data["reference_year"] = prior_yr
+    pool_audit = recovery.restore(
+        "stage_1", refs_dir, cand, venue=args.ref_venue, k=eff_k, selection=ref_selection,
+        min_pages=min_pages_for_venue(args.ref_venue) if auto_fetched else MIN_PEER_PAGES,
     )
+    if pool_audit is None:
+        pool_audit = _load_stage1_pool(
+            cand, refs_dir, venue=args.ref_venue, k=max(0, eff_k), ref_selection=ref_selection,
+            seed=args.seed, auto_fetched=auto_fetched, comparison_preset=comparison_preset,
+        )
     refs = pool_audit.valid_refs
     enrich_peer_tiers_from_presets(
         pool_audit.peer_audits, args.ref_venue, ref_year=prior_yr, target_year=args.year
@@ -1669,8 +1786,8 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
     pool_blocked = (len(refs) < required_k) or (pool_audit.low_relevance and not override_reason)
     if pool_blocked:
         progress.emit_stage("peers", "failed", f"Reference pool audit failed ({len(refs)}/{required_k} valid peers)")
-        if resume_stage_c:
-            print("Stage C resume requires the original reference pool. No papers were downloaded.", file=sys.stderr)
+        if reuse_peers:
+            print("Resume requires the original reference pool. No papers were downloaded.", file=sys.stderr)
             return 2
         eff_topic = (getattr(args, "ref_topic", "") or "").strip() or extract_candidate_topic_query(cand, max_terms=5)
         suggestions = suggest_same_field_papers(
@@ -1733,6 +1850,7 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
         ens_spec, _ = resolve_evaluator_spec(args.ensemble_model)
         models_to_run.append(ens_spec)
 
+    recovery.bind_models(models_to_run)
     resolved_model_devs = validate_model_gate(models_to_run)
     if resolved_model_devs:
         if not weak_override_reason:
@@ -1807,8 +1925,89 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
     evaluators_by_spec = _build_evaluators_by_spec(
         models_to_run, getattr(args, "codex_reasoning_effort", None)
     )
+
+    def finish(payload: dict, primary_rank: ComparativeRankResult, pairwise_res: DirectPairwiseResult | None,
+               recency_offset: float) -> int:
+        # Persist Stage 1 before any Stage 2 downloads or model calls.
+        cal_pred = payload["calibration"]
+        payload["ref_venue"] = args.ref_venue
+        payload["peer_replacements"] = recovery.replacements
+        payload["oral_comparison"] = None
+        if oral_eligible(cal_pred.get("positioning") or {}) and not getattr(args, "no_oral", False):
+            recovery.save_stage1(payload)
+        try:
+            oral_comparison = _run_stage2_oral_cohort(
+                args=args,
+                recovery=recovery,
+                cand=cand,
+                cand_path=cand_path,
+                stage1_refs=refs,
+                refs_dir=refs_dir,
+                prior_yr=prior_yr,
+                cal_pred=cal_pred,
+                models_to_run=models_to_run,
+                use_v2=use_v2,
+                prompt_ver=prompt_ver,
+                max_chars=max_chars,
+                use_vision=use_vision,
+                use_indep=use_indep,
+                use_pairwise=use_pairwise,
+                use_bidir=use_bidir,
+                workers=workers,
+                ckpt=ckpt,
+                recency_offset=recency_offset,
+                evaluators_by_spec=evaluators_by_spec,
+            )
+        except SubagentTasksPending as pending:
+            return _handle_pending_subagent(pending)
+        if cal_pred.get("calibrator_type") != "monotone_borda":
+            cal_pred["positioning"] = apply_stage2_strong_accept_gate(
+                cal_pred["positioning"], oral_comparison
+            )
+
+        payload["oral_comparison"] = oral_comparison
+        report_md = format_report_markdown(
+            payload["candidate_title"],
+            args.venue,
+            primary_rank,
+            cal_pred,
+            payload["dossier"],
+            pairwise_res=pairwise_res,
+            ensemble_models=[r["model"] for r in payload.get("ensemble_rankings", [])] or None,
+            venue_noise_info=(payload["venue_noise_info"]["noise_ratio_v"], payload["venue_noise_info"]["n_reviewers"]),
+            protocol_audit=payload["protocol_audit"],
+            oral_comparison=oral_comparison,
+        )
+        if recovery.replacements:
+            report_md += "\n\n## Reference replacements\n"
+            for item in recovery.replacements:
+                report_md += (
+                    f"\n- {item['stage']} · `{item['failed_paper_id']}` → "
+                    f"`{item['replacement_paper_id']}` ({item['reason']})"
+                )
+        return _write_evaluation_outputs(args=args, cand_path=cand_path, report_md=report_md, payload=payload)
+
+    if recovery.saved_report is not None:
+        saved = recovery.saved_report
+        if saved["ref_year"] != prior_yr or saved.get("prompt_version") != prompt_ver:
+            raise RecoveryError("Reference year or prompt version changed.")
+        try:
+            rank = ComparativeRankResult(**saved["ranking"])
+            duels = DirectPairwiseResult(**saved["pairwise"]) if saved.get("pairwise") else None
+        except (KeyError, TypeError) as exc:
+            raise RecoveryError("Incomplete Stage 1 result.") from exc
+        if (rank.k_refs != len(refs) or rank.n_permutations != eff_permutations
+                or [r.paper_id for r in refs] != [row["paper_id"] for row in saved["reference_pool"]]):
+            raise RecoveryError("Stage 1 reference pool or permutations changed.")
+        recovery.pin("stage_1", refs)
+        for name in ("blinding", "stage_a", "stage_b", "sanity", "stage_c1", "stage_c2", "stage_c3", "stage_d"):
+            progress.emit_stage(name, "completed", "Restored from the original Stage 1 report")
+        return finish(saved, rank, duels, float(saved["calibration"].get("recency_logit_offset") or 0.0))
+
     try:
-        primary_dossier, primary_rank, per_model_results, pairwise_res = _run_blind_cohort_pipeline(
+        primary_dossier, primary_rank, per_model_results, pairwise_res = _run_with_spare(
+            recovery=recovery, pool=pool_audit, directory=refs_dir, fetch=auto_fetched,
+            ref_venue=args.ref_venue, year=prior_yr, stage="stage_1", args=args, excluded=[],
             cand=cand,
             cand_path=cand_path,
             refs=refs,
@@ -1836,6 +2035,10 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
         )
     except SubagentTasksPending as pending:
         return _handle_pending_subagent(pending)
+    except PeerFailure as exc:
+        progress.emit_stage("stage_a", "failed", str(exc))
+        print(f"Stage A: {exc}. No eligible replacement left.", file=sys.stderr)
+        return 1
     except _ResumeCacheMiss as exc:
         progress.emit_stage("stage_a", "failed", str(exc))
         print(str(exc), file=sys.stderr)
@@ -1933,35 +2136,6 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
     )
 
     protocol_receipt["ref_venue"] = args.ref_venue
-    try:
-        oral_comparison = _run_stage2_oral_cohort(
-            args=args,
-            cand=cand,
-            cand_path=cand_path,
-            stage1_refs=refs,
-            refs_dir=refs_dir,
-            prior_yr=prior_yr,
-            cal_pred=cal_pred,
-            models_to_run=models_to_run,
-            use_v2=use_v2,
-            prompt_ver=prompt_ver,
-            max_chars=max_chars,
-            use_vision=use_vision,
-            use_indep=use_indep,
-            use_pairwise=use_pairwise,
-            use_bidir=use_bidir,
-            workers=workers,
-            ckpt=ckpt,
-            recency_offset=recency_offset,
-            evaluators_by_spec=evaluators_by_spec,
-        )
-    except SubagentTasksPending as pending:
-        return _handle_pending_subagent(pending)
-    if cal_pred.get("calibrator_type") != "monotone_borda":
-        cal_pred["positioning"] = apply_stage2_strong_accept_gate(
-            cal_pred["positioning"], oral_comparison
-        )
-
     display_title = cand.title.strip() if (cand.title and cand.title.strip()) else cand_path.name
     report_dossier = copy.deepcopy(primary_dossier.dossier)
     if prompt_ver == V41_PROMPT_VERSION:
@@ -1971,18 +2145,6 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
         )
         report_dossier["fatal_flaw_severity"] = rec_sev
         report_dossier["fatal_flaw_reason"] = rec_reason
-    report_md = format_report_markdown(
-        display_title,
-        args.venue,
-        primary_rank,
-        cal_pred,
-        report_dossier,
-        pairwise_res=pairwise_res,
-        ensemble_models=[r.model for _, _, r in per_model_results] if len(per_model_results) > 1 else None,
-        venue_noise_info=(noise_v, n_rev),
-        protocol_audit=protocol_receipt,
-        oral_comparison=oral_comparison,
-    )
     payload: dict[str, Any] = {
         "candidate": str(cand_path),
         "candidate_title": display_title,
@@ -2000,13 +2162,13 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
         "calibration": cal_pred,
         "ranking": primary_rank.to_dict(),
         "dossier": report_dossier,
-        "oral_comparison": oral_comparison,
+        "oral_comparison": None,
     }
     if pairwise_res is not None:
         payload["pairwise"] = pairwise_res.to_dict()
     if len(per_model_results) > 1:
         payload["ensemble_rankings"] = [r.to_dict() for _, _, r in per_model_results]
-    return _write_evaluation_outputs(args=args, cand_path=cand_path, report_md=report_md, payload=payload)
+    return finish(payload, primary_rank, pairwise_res, recency_offset)
 
 
 def _provisional_stage2_metadata(payload: dict[str, Any], ref_venue: str) -> dict[str, Any] | None:
@@ -2648,7 +2810,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_eval.add_argument("--workers", type=int, default=6, help="Parallel workers for Stage A/B/C calls (default: 6)")
     p_eval.add_argument("--seed", type=int, default=42)
     p_eval.add_argument("--checkpoint", default=None, help="Optional JSONL cache file (default: ~/.cache/p-accept/eval_cache.jsonl)")
-    p_eval.add_argument("--resume-stage-c", action="store_true",
+    resume = p_eval.add_mutually_exclusive_group()
+    resume.add_argument("--resume-stage-a", action="store_true",
+                        help="Continue Stage A with the saved reference pool and matching checkpoints")
+    resume.add_argument("--resume-stage-2", metavar="REPORT_JSON",
+                        help="Reuse a completed Stage 1 report and continue unfinished Stage 2 work")
+    resume.add_argument("--resume-stage-c", action="store_true",
                         help="Reuse local peers and require matching Stage A/B checkpoints before continuing Stage C")
     p_eval.add_argument("--no-cache", action="store_true", help="Disable persistent content-hashed dossier/ranking cache")
     p_eval.add_argument("--no-pdf", action="store_true", help="Skip automatic PDF report generation alongside Markdown/JSON")

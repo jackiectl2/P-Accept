@@ -50,7 +50,7 @@ def oral_summary(oral: dict[str, Any], *, lang: str = "en") -> str:
     if status != "scored":
         messages = {
             "disabled": ("Stage 2 top-tier comparison disabled (--no-oral).", "已关闭第二阶段高分同行对比（--no-oral）。"),
-            "failed": ("Stage 2 top-tier comparison could not complete; Stage 1 result unchanged.", "第二阶段高分同行对比未能完成，保留第一阶段结果。"),
+            "failed": ("Partial success. Stage 2 failed. Stage 1 result unchanged.", "部分成功。第二轮评审失败，保留第一轮结果。"),
             "unavailable": ("Too few distinct top-tier peers for Stage 2; Stage 1 result unchanged.", "同领域高分参考论文不足，保留第一阶段结果。"),
         }
         if status not in messages:
@@ -335,7 +335,7 @@ def format_report_markdown(
         )
     if cal_pred.get("support_warnings"):
         lines.append(
-            f"| **Calibration Support Warning** | **Out-of-Support Input** | "
+            "| **Calibration Support Warning** | **Out-of-Support Input** | "
             + "; ".join(str(w) for w in cal_pred["support_warnings"])
             + " |"
         )

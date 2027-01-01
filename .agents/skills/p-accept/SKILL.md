@@ -153,6 +153,8 @@ p-accept evaluate \
 
 For a different mode, add the corresponding `--token-mode` option from the table. Keep the same arguments on every resume. Use `--lang zh` for a Chinese report. The CLI uses `--pipeline v2` with `--prompt-version auto` resolving to `v4_1`. Only add `--ensemble-model` when the user requests a second evaluator.
 
+**Recovery in this fork.** Use a private, per-review `--checkpoint <job-dir>/eval_cache.jsonl` from the first run and keep its adjacent metadata. When asked to resume, use a fresh `--out` and append `--resume-stage-a` for interrupted first-round extraction or `--resume-stage-2 <report.json>` for any interrupted second-round step. Use the saved `stage1_report.json` if the final JSON is missing. Keep the existing `--resume-stage-c` path for first-round Stage C. If `oral_comparison.status` is `failed`, report partial success and the Stage 1 result only. Disclose any `peer_replacements`. Never infer a Stage 2 standing from Stage 1.
+
 **If `p-accept evaluate` runs in `host-subagent` mode (exit code `3`):**
 1. Never evaluate directly inside the main chat session, and **never** expose candidate filenames, `refs_dir` paths, reference titles, or `sealed_manifest.json` to any subagent.
 2. **Branch on `run_workflow` availability:**

@@ -25,6 +25,12 @@ blind_arena/
 # Raw per-call LLM checkpoints (large; contain model outputs about copyrighted papers).
 # Summary JSONs in results/*.json are committed.
 results/raw_evals/
+refs_*/
+eval_cache.jsonl
+eval_resume.json
+stage1_report.json
+*.jsonl.resume.json
+*.jsonl.stage1.json
 
 # Secrets & local env
 .env

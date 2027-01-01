@@ -12,7 +12,7 @@ import sys
 import threading
 import traceback
 from typing import Any
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import urlparse
 
 from p_accept.gui.api import dispatch_api
 from p_accept.gui.contracts import GuiError, LaunchConfig
@@ -154,8 +154,8 @@ def build_app_context(config: LaunchConfig, *, token: str | None = None) -> AppC
     reports = ReportService(files, workspace)
     catalog = CatalogService(files, reports=reports)
     preflight = PreflightService(files, pdf)
-    jobs = JobManager(workspace, files, preflight, reports, broker)
     prefill = _init_prefill(config, files, reports, security)
+    jobs = JobManager(workspace, files, preflight, reports, broker)
 
     return AppContext(
         config=config,

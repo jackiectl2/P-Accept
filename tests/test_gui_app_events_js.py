@@ -34,7 +34,7 @@ def _prepare_testable_app_module(tmp_path: Path) -> Path:
         assert boot in lines, f"Expected boot line {boot!r} in app.js"
     lines = [ln for ln in lines if ln.strip() not in _BOOT_LINES]
     lines.append(
-        "export { state, buildEvalRequest, formatJobError, computeStagesProgressPct, "
+        "export { state, buildEvalRequest, formatJobError, computeStagesProgressPct, loadInitialData, renderReport, "
         "applyJobSnapshot, handleJobEvent, renderLive, runPageCheck, selectReferencePool, runPreflight };"
     )
     out = tmp_path / "app_under_test.mjs"
@@ -73,6 +73,7 @@ class MockNode {{
     this.classList = new MockClassList(this);
     this.children = [];
     this.attributes = {{}};
+    this.events = {{}};
     this.style = {{ setProperty() {{}} }};
     this.textContent = "";
     this.disabled = false;
@@ -87,7 +88,7 @@ class MockNode {{
   replaceChildren(...list) {{ this.children = list.flat(); }}
   setAttribute(k, v) {{ this.attributes[k] = String(v); if (k === "id") nodes.set(String(v), this); }}
   getAttribute(k) {{ return this.attributes[k] ?? null; }}
-  addEventListener() {{}}
+  addEventListener(kind, handler) {{ this.events[kind] = handler; }}
   querySelector(sel) {{
     if (sel.startsWith("#")) return nodes.get(sel.slice(1)) || new MockNode("div", sel.slice(1));
     return null;
@@ -124,6 +125,9 @@ const mod = await import({json.dumps(app_mod.as_uri())});
 const {{ state, formatJobError, computeStagesProgressPct, applyJobSnapshot, handleJobEvent, renderLive }} = mod;
 
 const flush = () => new Promise((r) => setTimeout(r, 0));
+const flatten = (node) => [node, ...node.children.flatMap(flatten)];
+const content = (id) => flatten(getEl(id)).map(n => n.textContent).join(" ");
+const button = (id, text) => flatten(getEl(id)).find(n => n.tagName === "button" && n.textContent === text);
 const out = await (async () => {{
 {body_js}
 }})();
@@ -224,6 +228,85 @@ return {
     assert res["pctOne"] == 8.3
     assert res["pctThree"] == 25
     assert res["pctAll"] == 100
+
+
+def test_partial_artifact_opens_stage1_report_and_resumes_only_its_job(tmp_path: Path) -> None:
+    res = _run_node_harness(tmp_path, """
+const partial = {
+  job_id: "j2", state: "partial", report_id: "rep_2", can_resume: true, resume_stage: "stage_2",
+  stages: [{id: "stage_2", state: "failed", message: "Stage 2 failed"}],
+  progress_pct: 91.7, error: {message: "Timed out after 1200 seconds, token=private123"},
+  logs_tail: ["API_KEY=private123", "Authorization: Bearer private123"],
+};
+let closed = 0;
+let resumed = [];
+state.activeJob = {job_id: "j2", state: "running"};
+state.sseUnsub = () => { closed++; };
+state.elapsedTimer = setInterval(() => {}, 60000);
+api.getJob = async id => id === "j2" ? partial : {job_id: id, state: "failed", can_resume: false};
+api.getReport = async report_id => ({report_id, payload: {
+  oral_comparison: {status: "failed", error_type: "RuntimeError"},
+  peer_replacements: [{stage: "stage_2", failed_paper_id: "ref_1", replacement_paper_id: "ref_2", reason: "timeout"}],
+}});
+api.resumeJob = async id => { resumed.push(id); return {job_id: "j3"}; };
+handleJobEvent({kind: "artifact", ...partial});
+await flush();
+const report = content("view-report");
+const live = content("view-live");
+const before = {
+  closed, stopped: state.elapsedTimer === null, view: state.view, state: state.activeJob.state,
+  pct: getEl("ribbon-progress").textContent, label: getEl("ribbon-stage").textContent,
+  warns: report.includes("Stage 1 is complete") && live.includes("Stage 1 is complete"),
+  timeout: report.includes("1200 seconds"), replacement: report.includes("ref_1 → ref_2"),
+  secure: !report.includes("private123") && !live.includes("private123"),
+  resume: !!button("view-live", "Resume Stage 2"), canRead: !!button("view-live", "View Stage 1 report"),
+};
+await button("view-report", "Resume Stage 2").events.click();
+return {before, resumed, current: state.activeJob.job_id, saved: state.resumableJobs.length};
+""")
+    assert res == {
+        "before": {
+            "closed": 1, "stopped": True, "view": "report", "state": "partial",
+            "pct": "92%", "label": "Partial success", "warns": True, "timeout": True,
+            "replacement": True, "secure": True, "resume": True, "canRead": True,
+        },
+        "resumed": ["j2"], "current": "j3", "saved": 0,
+    }
+
+
+def test_reopen_checkpoint_and_legacy_partial_without_starting_work(tmp_path: Path) -> None:
+    res = _run_node_harness(tmp_path, """
+const previous = [
+  {job_id: "j3", state: "cancelled", can_resume: true, resume_stage: "stage_a"},
+  {job_id: "j2", state: "failed", can_resume: true, resume_stage: "stage_c"},
+];
+api.getConfig = api.getPresets = api.getModels = api.getExamples = async () => ({});
+api.listJobs = async () => ({jobs: previous});
+api.getJob = async id => previous.find(job => job.job_id === id);
+let starts = 0;
+api.resumeJob = api.startJob = async () => { starts++; };
+state.form.model = "custom";
+await mod.loadInitialData();
+const stageA = !!button("view-live", "Resume Stage A");
+const choices = flatten(getEl("view-configure")).filter(n => n.textContent === "View run");
+await choices[1].events.click();
+const stageC = !!button("view-live", "Resume Stage C");
+applyJobSnapshot({job_id: "j1", state: "succeeded", stages: [{id: "stage_2", state: "failed"}]});
+const label = getEl("ribbon-stage").textContent;
+state.activeReport = {report_id: "legacy", payload: {oral_comparison: {status: "failed", error_type: "RuntimeError"}}};
+mod.renderReport();
+const legacy = content("view-report");
+const noResume = !button("view-report", "Resume Stage 2");
+state.activeReport.payload.oral_comparison.status = "below_threshold";
+mod.renderReport();
+return {stageA, stageC, label, noResume, starts, model: state.form.model,
+        legacy: legacy.includes("Partial success") && legacy.includes("RuntimeError"),
+        below: content("view-report").includes("Partial success")};
+""")
+    assert res == {
+        "stageA": True, "stageC": True, "label": "Partial success", "noResume": True,
+        "starts": 0, "model": "custom", "legacy": True, "below": False,
+    }
 
 
 def test_snapshot_event_syncs_state_logs_handoff_and_terminal_cleanup(tmp_path: Path) -> None:

@@ -348,7 +348,7 @@ def _handle_post_dynamic(handler: Any, ctx: Any, path: str) -> bool:
     if m := _RE_JOB_RESUME.match(path):
         if _read_json_body(handler):
             raise GuiError(400, "INVALID_BODY", "Resume uses only the original job settings.")
-        handler.send_json(202, ctx.jobs.resume_stage_c(_validate_id(m.group(1), "job_id")))
+        handler.send_json(202, ctx.jobs.resume(_validate_id(m.group(1), "job_id")))
         return True
     if m := _RE_JOB_CANCEL.match(path):
         _read_json_body(handler)

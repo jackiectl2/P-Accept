@@ -263,6 +263,10 @@ class SubprocessRunner:
         _terminate_process(proc, timeout_s=timeout_s)
 
     @property
+    def pid(self) -> int | None:
+        return self._proc.pid if self._proc is not None else None
+
+    @property
     def cancelled(self) -> bool:
         with self._lock:
             return self._cancelled

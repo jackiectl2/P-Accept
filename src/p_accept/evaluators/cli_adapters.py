@@ -44,7 +44,7 @@ class CodexCLIOfflineEvaluator(BaseOfflineEvaluator):
     def __init__(
         self,
         model: str = "gpt-6-luna",
-        timeout: float = 600.0,
+        timeout: float = 1200.0,
         *,
         reasoning_effort: str | None = None,
     ) -> None:

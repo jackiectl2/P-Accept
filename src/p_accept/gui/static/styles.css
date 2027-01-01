@@ -780,6 +780,7 @@ button:disabled {
   background: var(--accent-cobalt);
 }
 
+.ribbon-dot.state-partial,
 .ribbon-dot.state-awaiting_host {
   background: var(--forensic-amber);
 }
@@ -890,6 +891,7 @@ button:disabled {
   background: var(--forensic-crimson);
 }
 
+.progress-fill.state-partial,
 .progress-fill.state-awaiting_host {
   background: var(--forensic-amber);
 }
@@ -1705,6 +1707,11 @@ textarea {
 .banner.warn {
   border-left-color: var(--forensic-amber);
   background: var(--forensic-amber-bg);
+}
+
+.recovery-panel .banner {
+  margin-top: 0;
+  overflow-wrap: anywhere;
 }
 
 .banner.error {

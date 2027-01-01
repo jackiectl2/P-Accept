@@ -52,7 +52,7 @@ def test_codex_effort_override_survives_retries_with_images(monkeypatch, tmp_pat
     assert evaluator.complete_json("s", "u", image_paths=images).parsed == {"ok": 1}
     assert len(seen) == 2
     for cmd, timeout in seen:
-        assert timeout == 600.0
+        assert timeout == 1200.0
         assert "--ignore-user-config" in cmd
         assert 'model_reasoning_effort="high"' in cmd
         assert [cmd[i + 1] for i, arg in enumerate(cmd) if arg == "-i"] == list(map(str, images))
